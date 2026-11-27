@@ -7,6 +7,7 @@ $extensions = @(
     ".png", ".gif", ".bmp", ".dib",
     ".ico", ".tif", ".tiff",
     ".webp", ".heic", ".heif", ".avif",
+    ".svg",
     ".jxr", ".wdp", ".hdp", ".dds", ".dng"
 )
 

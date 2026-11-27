@@ -15,14 +15,20 @@
 #include <objbase.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cwchar>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "com_ptr.h"
+#include "crop_controller.h"
 #include "image_loader.h"
 #include "renderer.h"
 
@@ -47,10 +53,12 @@ enum MenuCmd : UINT {
     IDM_ROT_CCW,
     IDM_FLIP_H,
     IDM_FLIP_V,
+    IDM_CROP,
     IDM_COPY_IMG,
     IDM_COPY_PATH,
     IDM_PASTE_IMG,
     IDM_TOGGLE_HUD,
+    IDM_TOGGLE_STRIP,
     IDM_TOGGLE_GRID,
     IDM_FULLSCREEN,
     IDM_FRAMELESS,
@@ -61,18 +69,6 @@ enum MenuCmd : UINT {
     IDM_EXIT
 };
 
-std::wstring GetParentDir(const std::wstring& path) {
-    size_t pos = path.find_last_of(L"\\/");
-    if (pos == std::wstring::npos) return L"";
-    return path.substr(0, pos);
-}
-
-std::wstring GetFileNameOnly(const std::wstring& path) {
-    size_t pos = path.find_last_of(L"\\/");
-    if (pos == std::wstring::npos) return path;
-    return path.substr(pos + 1);
-}
-
 std::wstring NormalizeFullPath(const std::wstring& input) {
     if (input.empty()) return L"";
     DWORD needed = GetFullPathNameW(input.c_str(), 0, nullptr, nullptr);
@@ -81,14 +77,6 @@ std::wstring NormalizeFullPath(const std::wstring& input) {
     DWORD written = GetFullPathNameW(input.c_str(), needed, buf.data(), nullptr);
     if (written == 0) return input;
     buf.resize(written);
-    return buf;
-}
-
-std::wstring FormatSizeText(uint64_t bytes) {
-    wchar_t buf[64];
-    if (bytes < 1024ull) swprintf(buf, 64, L"%llu B", static_cast<unsigned long long>(bytes));
-    else if (bytes < 1024ull * 1024ull) swprintf(buf, 64, L"%.1f KB", bytes / 1024.0);
-    else swprintf(buf, 64, L"%.2f MB", bytes / (1024.0 * 1024.0));
     return buf;
 }
 
@@ -102,22 +90,35 @@ std::wstring GetIniPath() {
     return L"";
 }
 
+std::wstring BuildDefaultCropSaveName(const std::wstring& srcPath) {
+    if (srcPath.empty() || srcPath == L"Clipboard") {
+        return L"clipboard_cropped.png";
+    }
+    std::wstring fname = GetFileNameOnly(srcPath);
+    size_t dot = fname.find_last_of(L'.');
+    std::wstring stem = (dot != std::wstring::npos) ? fname.substr(0, dot) : fname;
+    return stem + L"_cropped.png";
+}
+
 class PureGlassApp {
 public:
     LARGE_INTEGER startQpc{};
     LARGE_INTEGER qpcFreq{};
     bool benchMode = false;
+    bool startInCropMode = false;
     std::wstring benchOutputFile;
 
     HWND hwnd = nullptr;
     Renderer renderer;
     ImageLoaderService loader;
+    CropController crop;
 
     std::vector<std::wstring> folderFiles;
     std::wstring currentFolder;
     std::wstring currentPath;
     int currentIndex = -1;
     uint64_t generation = 0;
+    uint64_t folderScanGen = 0;
 
     std::shared_ptr<DecodedImage> currentImage;
     size_t currentFrame = 0;
@@ -138,6 +139,7 @@ public:
     bool trackingMouse = false;
     POINT dragLastPt{};
     bool hudBeforeFullscreen = true;
+    bool stripBeforeFullscreen = true;
 
     void LoadPrefs(int& outW, int& outH) {
         outW = 1180;
@@ -147,6 +149,7 @@ public:
         outW = std::clamp<int>(GetPrivateProfileIntW(L"Window", L"Width", 1180, ini.c_str()), 480, 3840);
         outH = std::clamp<int>(GetPrivateProfileIntW(L"Window", L"Height", 760, ini.c_str()), 360, 2160);
         renderer.SetShowHud(GetPrivateProfileIntW(L"View", L"ShowHud", 1, ini.c_str()) != 0);
+        renderer.SetShowThumbStrip(GetPrivateProfileIntW(L"View", L"ShowGallery", 1, ini.c_str()) != 0);
         renderer.SetShowCheckerboard(GetPrivateProfileIntW(L"View", L"Checkerboard", 1, ini.c_str()) != 0);
     }
 
@@ -165,6 +168,9 @@ public:
             }
         }
         WritePrivateProfileStringW(L"View", L"ShowHud", renderer.GetShowHud() ? L"1" : L"0", ini.c_str());
+        WritePrivateProfileStringW(L"View", L"ShowGallery",
+                                   (isFullscreen ? stripBeforeFullscreen : renderer.GetShowThumbStrip()) ? L"1" : L"0",
+                                   ini.c_str());
         WritePrivateProfileStringW(L"View", L"Checkerboard", renderer.GetShowCheckerboard() ? L"1" : L"0", ini.c_str());
     }
 
@@ -186,6 +192,7 @@ public:
         s.isFullscreen = isFullscreen;
         s.isFrameless = isFrameless;
         s.isLoading = isLoading;
+        s.isCropActive = crop.IsActive();
         s.errorText = errorText;
         return s;
     }
@@ -194,7 +201,7 @@ public:
         if (!hwnd) return;
         if (!currentImage || !currentImage->ok) {
             if (!currentPath.empty() && isLoading) {
-                std::wstring t = GetFileNameOnly(currentPath) + L"  —  PureGlass";
+                std::wstring t = GetFileNameOnly(currentPath) + L"  \u2014  PureGlass";
                 SetWindowTextW(hwnd, t.c_str());
             } else {
                 SetWindowTextW(hwnd, L"PureGlass");
@@ -205,7 +212,7 @@ public:
         wchar_t buf[512];
         int zoomPct = static_cast<int>(std::round(renderer.GetZoom() * 100.0f));
         std::wstring fname = GetFileNameOnly(currentPath);
-        std::wstring sizeStr = FormatSizeText(currentImage->fileSize);
+        std::wstring sizeStr = FormatFileSize(currentImage->fileSize);
 
         if (currentIndex >= 0 && !folderFiles.empty()) {
             swprintf(buf, 512, L"%ls  [%d/%zu]  %u\u00D7%u  %ls  %d%%  \u2014  PureGlass",
@@ -254,9 +261,32 @@ public:
         loader.Prefetch(neighbors);
     }
 
+    void RequestVisibleThumbnails() {
+        renderer.UpdateStripState(isFullscreen, crop.IsActive());
+        if (!renderer.IsThumbStripShown(isFullscreen, crop.IsActive())) return;
+        std::vector<std::wstring> needed;
+        renderer.GetNeededThumbnailPaths(needed);
+        if (needed.empty()) return;
+
+        std::vector<std::wstring> toDecode;
+        toDecode.reserve(needed.size());
+        for (const auto& p : needed) {
+            auto cached = loader.GetCachedThumbnail(p);
+            if (cached && cached->ok) {
+                renderer.UploadThumbnail(cached);
+            } else {
+                toDecode.push_back(p);
+            }
+        }
+        if (!toDecode.empty()) {
+            loader.RequestThumbnails(toDecode, folderScanGen);
+        }
+    }
+
     void ApplyLoadedImage(const std::shared_ptr<DecodedImage>& img) {
         isLoading = false;
         StopAnimTimer();
+        crop.Exit();
         currentFrame = 0;
         animPaused = false;
 
@@ -267,6 +297,13 @@ public:
             if (img->IsAnimated()) {
                 ScheduleNextAnimFrame();
             }
+            if (startInCropMode && !img->IsAnimated()) {
+                startInCropMode = false;
+                float dw = 0.0f, dh = 0.0f;
+                renderer.GetDisplayImageSize(dw, dh);
+                crop.Enter(dw, dh);
+                if (renderer.IsFitMode()) renderer.FitToWindow(false);
+            }
         } else {
             currentImage.reset();
             renderer.ClearImage();
@@ -276,6 +313,7 @@ public:
         UpdateTitle();
         RequestRedraw();
         QueueNeighborPrefetch();
+        RequestVisibleThumbnails();
     }
 
     void OpenPath(const std::wstring& rawPath, bool rescanFolder = true) {
@@ -288,16 +326,20 @@ public:
             return;
         }
 
-        // If user dropped or passed a directory, scan it and open the first image!
+        crop.Exit();
+
         if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
             ++generation;
+            ++folderScanGen;
             currentFolder = path;
             currentPath.clear();
             folderFiles.clear();
             currentIndex = -1;
+            renderer.ClearThumbnails();
+            renderer.SetThumbnailList(&folderFiles, currentIndex);
             isLoading = true;
             errorText.clear();
-            loader.RequestFolderScan(path, L"", generation);
+            loader.RequestFolderScan(path, L"", folderScanGen);
             UpdateTitle();
             RequestRedraw();
             return;
@@ -307,7 +349,12 @@ public:
         currentPath = path;
         errorText.clear();
 
-        // Check LRU cache for 0ms instant hit!
+        std::wstring dir = GetParentDir(path);
+        bool willRescan = rescanFolder || (_wcsicmp(dir.c_str(), currentFolder.c_str()) != 0) || folderFiles.empty();
+        if (!willRescan) {
+            renderer.SetThumbnailList(&folderFiles, currentIndex, isFullscreen, crop.IsActive());
+        }
+
         auto cached = loader.GetCached(path);
         if (cached && cached->ok) {
             ApplyLoadedImage(cached);
@@ -317,12 +364,16 @@ public:
             UpdateTitle();
         }
 
-        std::wstring dir = GetParentDir(path);
-        if (rescanFolder || _wcsicmp(dir.c_str(), currentFolder.c_str()) != 0 || folderFiles.empty()) {
+        if (willRescan) {
             currentFolder = dir;
             folderFiles.clear();
             currentIndex = -1;
-            loader.RequestFolderScan(dir, path, generation);
+            ++folderScanGen;
+            renderer.ClearThumbnails();
+            renderer.SetThumbnailList(&folderFiles, currentIndex, isFullscreen, crop.IsActive());
+            loader.RequestFolderScan(dir, path, folderScanGen);
+        } else {
+            RequestVisibleThumbnails();
         }
     }
 
@@ -385,12 +436,62 @@ public:
         TriggerToast(L"Copied file path");
     }
 
+    DecodedFrame BuildDisplayFrame() const {
+        if (!currentImage || !currentImage->ok || currentImage->frames.empty()) return {};
+        const DecodedFrame& base = currentImage->frames[currentFrame % currentImage->frames.size()];
+        return TransformFramePixels(base, renderer.GetRotation(), renderer.GetFlipH(), renderer.GetFlipV());
+    }
+
+    DecodedFrame BuildCroppedDisplayFrame() const {
+        DecodedFrame disp = BuildDisplayFrame();
+        if (disp.pixels.empty() || !crop.IsActive()) return disp;
+        uint32_t cx = 0, cy = 0, cw = 0, ch = 0;
+        crop.GetPixelRect(cx, cy, cw, ch);
+        return CropFramePixels(disp, cx, cy, cw, ch);
+    }
+
+    void ExitCropMode() {
+        if (!crop.IsActive()) return;
+        crop.Exit();
+        renderer.UpdateStripState(isFullscreen, false);
+        if (renderer.IsFitMode()) renderer.FitToWindow(false);
+        UpdateTitle();
+        RequestVisibleThumbnails();
+        RequestRedraw();
+    }
+
+    void ToggleCropMode() {
+        if (!renderer.HasImage()) return;
+        if (crop.IsActive()) {
+            ExitCropMode();
+            return;
+        }
+        if (currentImage && currentImage->IsAnimated()) {
+            TriggerToast(L"Crop is not available on animated GIFs");
+            return;
+        }
+        float dw = 0.0f, dh = 0.0f;
+        renderer.GetDisplayImageSize(dw, dh);
+        crop.Enter(dw, dh);
+        renderer.UpdateStripState(isFullscreen, true);
+        if (renderer.IsFitMode()) renderer.FitToWindow(false);
+        UpdateTitle();
+        RequestRedraw();
+    }
+
+    void SyncCropOnTransform() {
+        if (!crop.IsActive()) return;
+        float dw = 0.0f, dh = 0.0f;
+        renderer.GetDisplayImageSize(dw, dh);
+        crop.Enter(dw, dh);
+    }
+
     void CopyImageToClipboard() {
         if (!currentImage || !currentImage->ok || currentImage->frames.empty()) return;
-        const DecodedFrame& f = currentImage->frames[currentFrame % currentImage->frames.size()];
+        const bool wasCrop = crop.IsActive();
+        DecodedFrame f = wasCrop ? BuildCroppedDisplayFrame() : BuildDisplayFrame();
         if (f.width == 0 || f.height == 0 || f.pixels.empty()) return;
 
-        // Convert premultiplied top-down PBGRA to standard bottom-up 32bpp BI_RGB DIB
         size_t pixelBytes = static_cast<size_t>(f.width) * f.height * 4;
         size_t totalBytes = sizeof(BITMAPINFOHEADER) + pixelBytes;
         HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, totalBytes);
@@ -405,7 +506,7 @@ public:
         BITMAPINFOHEADER bih{};
         bih.biSize = sizeof(BITMAPINFOHEADER);
         bih.biWidth = static_cast<LONG>(f.width);
-        bih.biHeight = static_cast<LONG>(f.height); // bottom-up
+        bih.biHeight = static_cast<LONG>(f.height);
         bih.biPlanes = 1;
         bih.biBitCount = 32;
         bih.biCompression = BI_RGB;
@@ -441,9 +542,63 @@ public:
                 GlobalFree(hMem);
             }
             CloseClipboard();
-            TriggerToast(L"Copied image");
+            if (wasCrop) {
+                ExitCropMode();
+                TriggerToast(L"Copied cropped image");
+            } else {
+                TriggerToast(L"Copied image");
+            }
         } else {
             GlobalFree(hMem);
+        }
+    }
+
+    void SaveCroppedImage() {
+        if (!crop.IsActive() || !renderer.HasImage()) return;
+        DecodedFrame cropped = BuildCroppedDisplayFrame();
+        if (cropped.width == 0 || cropped.height == 0 || cropped.pixels.empty()) return;
+
+        std::wstring defName = BuildDefaultCropSaveName(currentPath);
+        std::vector<wchar_t> fileBuf(32768, L'\0');
+        wcsncpy(fileBuf.data(), defName.c_str(), fileBuf.size() - 1);
+
+        static const wchar_t kSaveFilter[] =
+            L"PNG Image (*.png)\0*.png\0"
+            L"JPEG Image (*.jpg)\0*.jpg\0"
+            L"Bitmap (*.bmp)\0*.bmp\0"
+            L"TIFF Image (*.tif)\0*.tif\0\0";
+
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = kSaveFilter;
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = fileBuf.data();
+        ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
+        ofn.lpstrInitialDir = currentFolder.empty() ? nullptr : currentFolder.c_str();
+        ofn.lpstrDefExt = L"png";
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER;
+
+        if (!GetSaveFileNameW(&ofn)) return;
+
+        std::wstring outPath = fileBuf.data();
+        std::wstring err;
+        if (SaveFrameToFile(cropped, outPath, err)) {
+            loader.Invalidate(outPath);
+            renderer.InvalidateThumbnail(outPath);
+            ExitCropMode();
+
+            wchar_t msg[128];
+            swprintf(msg, 128, L"Saved crop (%u\u00D7%u)", cropped.width, cropped.height);
+            TriggerToast(msg);
+
+            std::wstring savedDir = GetParentDir(outPath);
+            if (!currentFolder.empty() && _wcsicmp(savedDir.c_str(), currentFolder.c_str()) == 0) {
+                ++folderScanGen;
+                loader.RequestFolderScan(currentFolder, currentPath, folderScanGen);
+            }
+        } else {
+            TriggerToast(err.empty() ? L"Save failed" : err);
         }
     }
 
@@ -451,10 +606,13 @@ public:
         auto img = DecodeImageFromClipboard(hwnd);
         if (img && img->ok) {
             ++generation;
+            ++folderScanGen;
             currentPath = L"Clipboard";
             currentFolder.clear();
             folderFiles.clear();
             currentIndex = -1;
+            renderer.ClearThumbnails();
+            renderer.SetThumbnailList(&folderFiles, currentIndex);
             ApplyLoadedImage(img);
             TriggerToast(L"Pasted clipboard image");
         } else {
@@ -476,7 +634,9 @@ public:
         op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
 
         if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) {
+            crop.Exit();
             loader.Invalidate(currentPath);
+            renderer.InvalidateThumbnail(currentPath);
             if (currentIndex >= 0 && currentIndex < static_cast<int>(folderFiles.size())) {
                 folderFiles.erase(folderFiles.begin() + currentIndex);
                 if (folderFiles.empty()) {
@@ -484,7 +644,9 @@ public:
                     currentIndex = -1;
                     currentImage.reset();
                     renderer.ClearImage();
+                    renderer.SetThumbnailList(&folderFiles, currentIndex);
                     UpdateTitle();
+                    RequestRedraw();
                     TriggerToast(L"Moved to Recycle Bin");
                 } else {
                     if (currentIndex >= static_cast<int>(folderFiles.size())) {
@@ -498,9 +660,22 @@ public:
                 currentImage.reset();
                 renderer.ClearImage();
                 UpdateTitle();
+                RequestRedraw();
                 TriggerToast(L"Moved to Recycle Bin");
             }
         }
+    }
+
+    void ToggleThumbStrip() {
+        renderer.SetShowThumbStrip(!renderer.GetShowThumbStrip());
+        if (isFullscreen) {
+            stripBeforeFullscreen = renderer.GetShowThumbStrip();
+        }
+        renderer.SetThumbnailList(&folderFiles, currentIndex, isFullscreen, crop.IsActive());
+        if (renderer.IsFitMode()) renderer.FitToWindow(false);
+        UpdateTitle();
+        RequestVisibleThumbnails();
+        TriggerToast(renderer.GetShowThumbStrip() ? L"Thumbnail Strip: On" : L"Thumbnail Strip: Off");
     }
 
     void ToggleFullscreen() {
@@ -512,9 +687,11 @@ public:
                 GetWindowPlacement(hwnd, &savedPlacement);
             }
             hudBeforeFullscreen = renderer.GetShowHud();
+            stripBeforeFullscreen = renderer.GetShowThumbStrip();
             renderer.SetShowHud(false);
             isFullscreen = true;
             isFrameless = false;
+            renderer.UpdateStripState(isFullscreen, crop.IsActive());
 
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
@@ -529,6 +706,8 @@ public:
         } else {
             isFullscreen = false;
             renderer.SetShowHud(hudBeforeFullscreen);
+            renderer.SetShowThumbStrip(stripBeforeFullscreen);
+            renderer.UpdateStripState(isFullscreen, crop.IsActive());
             SetWindowLongPtrW(hwnd, GWL_STYLE, savedStyle);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, savedExStyle);
             SetWindowPlacement(hwnd, &savedPlacement);
@@ -537,6 +716,8 @@ public:
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         }
         if (renderer.IsFitMode()) renderer.FitToWindow(false);
+        UpdateTitle();
+        RequestVisibleThumbnails();
         RequestRedraw();
     }
 
@@ -569,25 +750,30 @@ public:
 
     void ExecuteHudAction(HudAction act) {
         switch (act) {
-            case HudAction::OpenFile:    OpenFileDialog(); break;
-            case HudAction::Prev:        NavigateBy(-1); break;
-            case HudAction::Next:        NavigateBy(1); break;
-            case HudAction::ZoomOut:     renderer.ZoomByCenter(1.0f / 1.25f); UpdateTitle(); RequestRedraw(); break;
-            case HudAction::ZoomIn:      renderer.ZoomByCenter(1.25f); UpdateTitle(); RequestRedraw(); break;
-            case HudAction::ActualSize:  renderer.SetActualSize(); UpdateTitle(); TriggerToast(L"100% Actual Size"); break;
-            case HudAction::Fit:         renderer.FitToWindow(false); UpdateTitle(); TriggerToast(L"Fit to Window"); break;
-            case HudAction::RotateLeft:  renderer.RotateCCW(); UpdateTitle(); RequestRedraw(); break;
-            case HudAction::RotateRight: renderer.RotateCW(); UpdateTitle(); RequestRedraw(); break;
-            case HudAction::FlipH:       renderer.FlipHorizontal(); RequestRedraw(); break;
+            case HudAction::OpenFile:      OpenFileDialog(); break;
+            case HudAction::Prev:          NavigateBy(-1); break;
+            case HudAction::Next:          NavigateBy(1); break;
+            case HudAction::ZoomOut:       renderer.ZoomByCenter(1.0f / 1.25f); UpdateTitle(); RequestRedraw(); break;
+            case HudAction::ZoomIn:        renderer.ZoomByCenter(1.25f); UpdateTitle(); RequestRedraw(); break;
+            case HudAction::ActualSize:    renderer.SetActualSize(); UpdateTitle(); TriggerToast(L"100% Actual Size"); break;
+            case HudAction::Fit:           renderer.FitToWindow(false); UpdateTitle(); TriggerToast(L"Fit to Window"); break;
+            case HudAction::RotateLeft:    renderer.RotateCCW(); SyncCropOnTransform(); UpdateTitle(); RequestRedraw(); break;
+            case HudAction::RotateRight:   renderer.RotateCW(); SyncCropOnTransform(); UpdateTitle(); RequestRedraw(); break;
+            case HudAction::FlipH:         renderer.FlipHorizontal(); SyncCropOnTransform(); RequestRedraw(); break;
+            case HudAction::ToggleCrop:    ToggleCropMode(); break;
+            case HudAction::ToggleGallery: ToggleThumbStrip(); break;
             case HudAction::Checkerboard:
                 renderer.SetShowCheckerboard(!renderer.GetShowCheckerboard());
                 TriggerToast(renderer.GetShowCheckerboard() ? L"Checkerboard: On" : L"Checkerboard: Off");
                 break;
-            case HudAction::Fullscreen:  ToggleFullscreen(); break;
+            case HudAction::Fullscreen:    ToggleFullscreen(); break;
             case HudAction::Help:
                 renderer.SetShowHelp(!renderer.GetShowHelp());
                 RequestRedraw();
                 break;
+            case HudAction::CropSave:      SaveCroppedImage(); break;
+            case HudAction::CropCopy:      CopyImageToClipboard(); break;
+            case HudAction::CropCancel:    ExitCropMode(); break;
             default: break;
         }
     }
@@ -597,6 +783,7 @@ public:
         if (!menu) return;
 
         bool hasImg = renderer.HasImage();
+        bool canCrop = hasImg && !(currentImage && currentImage->IsAnimated());
         bool hasFile = !currentPath.empty() && currentPath != L"Clipboard";
         bool hasMulti = folderFiles.size() > 1;
 
@@ -612,13 +799,16 @@ public:
         AppendMenuW(menu, MF_STRING | (hasImg ? 0 : MF_GRAYED), IDM_ROT_CCW, L"Rotate Counter-Clockwise\tL");
         AppendMenuW(menu, MF_STRING | (hasImg ? 0 : MF_GRAYED), IDM_FLIP_H, L"Flip Horizontal\tH");
         AppendMenuW(menu, MF_STRING | (hasImg ? 0 : MF_GRAYED), IDM_FLIP_V, L"Flip Vertical\tV");
+        AppendMenuW(menu, MF_STRING | (canCrop ? 0 : MF_GRAYED) | (crop.IsActive() ? MF_CHECKED : 0),
+                    IDM_CROP, L"Crop Image...\tC");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (hasImg ? 0 : MF_GRAYED), IDM_COPY_IMG, L"Copy Image\tCtrl+C");
         AppendMenuW(menu, MF_STRING | (hasFile ? 0 : MF_GRAYED), IDM_COPY_PATH, L"Copy File Path\tCtrl+Shift+C");
         AppendMenuW(menu, MF_STRING, IDM_PASTE_IMG, L"Paste Image\tCtrl+V");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING | (renderer.GetShowHud() ? MF_CHECKED : 0), IDM_TOGGLE_HUD, L"Show Toolbar\tT");
-        AppendMenuW(menu, MF_STRING | (renderer.GetShowCheckerboard() ? MF_CHECKED : 0), IDM_TOGGLE_GRID, L"Checkerboard Grid\tG");
+        AppendMenuW(menu, MF_STRING | (renderer.GetShowThumbStrip() ? MF_CHECKED : 0), IDM_TOGGLE_STRIP, L"Thumbnail Strip\tG");
+        AppendMenuW(menu, MF_STRING | (renderer.GetShowCheckerboard() ? MF_CHECKED : 0), IDM_TOGGLE_GRID, L"Checkerboard Grid\tB");
         AppendMenuW(menu, MF_STRING | (isFullscreen ? MF_CHECKED : 0), IDM_FULLSCREEN, L"Fullscreen\tF");
         AppendMenuW(menu, MF_STRING | (isFrameless ? MF_CHECKED : 0), IDM_FRAMELESS, L"Frameless Window\tF10");
         AppendMenuW(menu, MF_STRING | (isTopMost ? MF_CHECKED : 0), IDM_TOPMOST, L"Always on Top\tCtrl+T");
@@ -641,10 +831,11 @@ public:
             case IDM_PREV:        NavigateBy(-1); break;
             case IDM_FIT:         renderer.FitToWindow(false); UpdateTitle(); TriggerToast(L"Fit to Window"); break;
             case IDM_ACTUAL:      renderer.SetActualSize(); UpdateTitle(); TriggerToast(L"100% Actual Size"); break;
-            case IDM_ROT_CW:      renderer.RotateCW(); UpdateTitle(); RequestRedraw(); break;
-            case IDM_ROT_CCW:     renderer.RotateCCW(); UpdateTitle(); RequestRedraw(); break;
-            case IDM_FLIP_H:      renderer.FlipHorizontal(); RequestRedraw(); break;
-            case IDM_FLIP_V:      renderer.FlipVertical(); RequestRedraw(); break;
+            case IDM_ROT_CW:      renderer.RotateCW(); SyncCropOnTransform(); UpdateTitle(); RequestRedraw(); break;
+            case IDM_ROT_CCW:     renderer.RotateCCW(); SyncCropOnTransform(); UpdateTitle(); RequestRedraw(); break;
+            case IDM_FLIP_H:      renderer.FlipHorizontal(); SyncCropOnTransform(); RequestRedraw(); break;
+            case IDM_FLIP_V:      renderer.FlipVertical(); SyncCropOnTransform(); RequestRedraw(); break;
+            case IDM_CROP:        ToggleCropMode(); break;
             case IDM_COPY_IMG:    CopyImageToClipboard(); break;
             case IDM_COPY_PATH:   CopyPathToClipboard(); break;
             case IDM_PASTE_IMG:   PasteImageFromClipboard(); break;
@@ -653,6 +844,7 @@ public:
                 if (renderer.IsFitMode()) renderer.FitToWindow(false);
                 RequestRedraw();
                 break;
+            case IDM_TOGGLE_STRIP: ToggleThumbStrip(); break;
             case IDM_TOGGLE_GRID:
                 renderer.SetShowCheckerboard(!renderer.GetShowCheckerboard());
                 TriggerToast(renderer.GetShowCheckerboard() ? L"Checkerboard: On" : L"Checkerboard: Off");
@@ -663,6 +855,7 @@ public:
             case IDM_REFRESH:
                 if (!currentPath.empty() && currentPath != L"Clipboard") {
                     loader.Invalidate(currentPath);
+                    renderer.InvalidateThumbnail(currentPath);
                     OpenPath(currentPath, true);
                     TriggerToast(L"Reloaded");
                 }
@@ -690,14 +883,21 @@ public:
             return;
         }
 
+        if (crop.IsActive()) {
+            if (vk == VK_RETURN && !alt) { SaveCroppedImage(); return; }
+            if (vk == VK_ESCAPE) { ExitCropMode(); return; }
+            if (ctrl && vk == 'C') { CopyImageToClipboard(); return; }
+            if (vk == 'C' && !ctrl) { ExitCropMode(); return; }
+        }
+
         if (ctrl && vk == 'O') { OpenFileDialog(); return; }
         if (ctrl && shift && vk == 'C') { CopyPathToClipboard(); return; }
         if (ctrl && vk == 'C') { CopyImageToClipboard(); return; }
         if (ctrl && vk == 'V') { PasteImageFromClipboard(); return; }
         if (ctrl && vk == 'E') { RevealInExplorer(); return; }
         if (ctrl && vk == 'T') { ToggleTopMost(); return; }
-        if (ctrl && vk == VK_RIGHT) { renderer.RotateCW(); UpdateTitle(); RequestRedraw(); return; }
-        if (ctrl && vk == VK_LEFT)  { renderer.RotateCCW(); UpdateTitle(); RequestRedraw(); return; }
+        if (ctrl && vk == VK_RIGHT) { renderer.RotateCW(); SyncCropOnTransform(); UpdateTitle(); RequestRedraw(); return; }
+        if (ctrl && vk == VK_LEFT)  { renderer.RotateCCW(); SyncCropOnTransform(); UpdateTitle(); RequestRedraw(); return; }
         if (alt && vk == VK_RETURN) { ToggleFullscreen(); return; }
 
         switch (vk) {
@@ -731,7 +931,6 @@ public:
                 break;
             case '0':
             case VK_NUMPAD0:
-            case 'B':
                 renderer.FitToWindow(shift);
                 UpdateTitle();
                 TriggerToast(shift ? L"Scale to Fit" : L"Fit to Window");
@@ -744,21 +943,35 @@ public:
                 break;
             case 'R':
                 renderer.RotateCW();
+                SyncCropOnTransform();
                 UpdateTitle();
                 RequestRedraw();
                 break;
             case 'L':
                 renderer.RotateCCW();
+                SyncCropOnTransform();
                 UpdateTitle();
                 RequestRedraw();
                 break;
             case 'H':
                 renderer.FlipHorizontal();
+                SyncCropOnTransform();
                 RequestRedraw();
                 break;
             case 'V':
                 renderer.FlipVertical();
+                SyncCropOnTransform();
                 RequestRedraw();
+                break;
+            case 'C':
+                ToggleCropMode();
+                break;
+            case 'G':
+                ToggleThumbStrip();
+                break;
+            case 'B':
+                renderer.SetShowCheckerboard(!renderer.GetShowCheckerboard());
+                TriggerToast(renderer.GetShowCheckerboard() ? L"Checkerboard: On" : L"Checkerboard: Off");
                 break;
             case 'F':
             case VK_F11:
@@ -771,10 +984,6 @@ public:
                 renderer.SetShowHud(!renderer.GetShowHud());
                 if (renderer.IsFitMode()) renderer.FitToWindow(false);
                 RequestRedraw();
-                break;
-            case 'G':
-                renderer.SetShowCheckerboard(!renderer.GetShowCheckerboard());
-                TriggerToast(renderer.GetShowCheckerboard() ? L"Checkerboard: On" : L"Checkerboard: Off");
                 break;
             case VK_F5:
                 HandleCommand(IDM_REFRESH);
@@ -815,7 +1024,7 @@ public:
                 }
                 break;
             case VK_F1:
-            case VK_OEM_2: // '?' / '/'
+            case VK_OEM_2:
                 renderer.SetShowHelp(!renderer.GetShowHelp());
                 RequestRedraw();
                 break;
@@ -861,6 +1070,19 @@ public:
         PostMessageW(hwnd, WM_CLOSE, 0, 0);
     }
 
+    void DrainPendingMessages() {
+        MSG m{};
+        while (PeekMessageW(&m, hwnd, WM_APP_IMAGE_READY, WM_APP_THUMB_READY, PM_REMOVE)) {
+            if (m.message == WM_APP_IMAGE_READY) {
+                delete reinterpret_cast<std::shared_ptr<DecodedImage>*>(m.lParam);
+            } else if (m.message == WM_APP_FOLDER_READY) {
+                delete reinterpret_cast<FolderScanResult*>(m.lParam);
+            } else if (m.message == WM_APP_THUMB_READY) {
+                delete reinterpret_cast<std::shared_ptr<DecodedThumbnail>*>(m.lParam);
+            }
+        }
+    }
+
     LRESULT WndProc(UINT msg, WPARAM wParam, LPARAM lParam) {
         switch (msg) {
             case WM_ERASEBKGND:
@@ -869,7 +1091,7 @@ public:
             case WM_PAINT: {
                 PAINTSTRUCT ps{};
                 BeginPaint(hwnd, &ps);
-                renderer.Render(BuildStatus());
+                renderer.Render(BuildStatus(), &crop);
                 EndPaint(hwnd, &ps);
                 if (benchMode && (currentImage || !errorText.empty())) {
                     FinishBenchmarkIfNeeded();
@@ -884,6 +1106,7 @@ public:
                     UINT dpi = GetDpiForWindow(hwnd);
                     renderer.Resize(w, h, dpi > 0 ? static_cast<float>(dpi) / 96.0f : 1.0f);
                     UpdateTitle();
+                    RequestVisibleThumbnails();
                     RequestRedraw();
                 }
                 return 0;
@@ -900,6 +1123,7 @@ public:
                 renderer.Resize(static_cast<uint32_t>(rc.right - rc.left),
                                 static_cast<uint32_t>(rc.bottom - rc.top),
                                 static_cast<float>(newDpi) / 96.0f);
+                RequestVisibleThumbnails();
                 RequestRedraw();
                 return 0;
             }
@@ -908,6 +1132,9 @@ public:
                 auto* holder = reinterpret_cast<std::shared_ptr<DecodedImage>*>(lParam);
                 uint64_t msgGen = static_cast<uint64_t>(wParam);
                 if (holder) {
+                    if (*holder && (*holder)->ok) {
+                        loader.PutCached((*holder)->path, *holder);
+                    }
                     if (msgGen == generation) {
                         ApplyLoadedImage(*holder);
                     }
@@ -919,22 +1146,49 @@ public:
             case WM_APP_FOLDER_READY: {
                 auto* res = reinterpret_cast<FolderScanResult*>(lParam);
                 if (res) {
-                    if (_wcsicmp(res->folderPath.c_str(), currentFolder.c_str()) == 0) {
+                    if (res->generation == folderScanGen &&
+                        _wcsicmp(res->folderPath.c_str(), currentFolder.c_str()) == 0) {
                         folderFiles = std::move(res->files);
-                        currentIndex = res->targetIndex;
-                        // If user opened a directory directly, load its first image
-                        if (currentPath.empty() && !folderFiles.empty()) {
+                        currentIndex = -1;
+                        if (!currentPath.empty()) {
+                            std::wstring curLow = ToLowerW(currentPath);
+                            for (size_t i = 0; i < folderFiles.size(); ++i) {
+                                if (ToLowerW(folderFiles[i]) == curLow) {
+                                    currentIndex = static_cast<int>(i);
+                                    break;
+                                }
+                            }
+                        } else if (!folderFiles.empty()) {
                             currentIndex = 0;
                             OpenPath(folderFiles[0], false);
-                        } else if (currentPath.empty() && folderFiles.empty()) {
+                        } else {
                             isLoading = false;
                             errorText = L"No supported images found in this folder";
                         }
+
+                        renderer.SetThumbnailList(&folderFiles, currentIndex, isFullscreen, crop.IsActive());
+                        if (renderer.IsFitMode() && renderer.HasImage()) {
+                            renderer.FitToWindow(false);
+                        }
                         UpdateTitle();
+                        RequestVisibleThumbnails();
                         RequestRedraw();
                         QueueNeighborPrefetch();
                     }
                     delete res;
+                }
+                return 0;
+            }
+
+            case WM_APP_THUMB_READY: {
+                auto* holder = reinterpret_cast<std::shared_ptr<DecodedThumbnail>*>(lParam);
+                uint64_t msgGen = static_cast<uint64_t>(wParam);
+                if (holder) {
+                    if (msgGen == folderScanGen && *holder && (*holder)->ok) {
+                        renderer.UploadThumbnail(*holder);
+                        RequestRedraw();
+                    }
+                    delete holder;
                 }
                 return 0;
             }
@@ -967,6 +1221,16 @@ public:
 
             case WM_MOUSEWHEEL: {
                 int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                ScreenToClient(hwnd, &pt);
+
+                if (renderer.IsPointInThumbStrip(static_cast<float>(pt.x), static_cast<float>(pt.y))) {
+                    renderer.ScrollThumbStrip(-static_cast<float>(delta) * 0.85f);
+                    RequestVisibleThumbnails();
+                    RequestRedraw();
+                    return 0;
+                }
+
                 const bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
                 const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                 const bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -980,8 +1244,6 @@ public:
                     renderer.PanBy(static_cast<float>(delta) * 0.5f, 0.0f);
                     RequestRedraw();
                 } else {
-                    POINT pt{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-                    ScreenToClient(hwnd, &pt);
                     float steps = static_cast<float>(delta) / static_cast<float>(WHEEL_DELTA);
                     float factor = std::pow(1.16f, steps);
                     renderer.ZoomBy(factor, static_cast<float>(pt.x), static_cast<float>(pt.y));
@@ -999,7 +1261,14 @@ public:
                     TrackMouseEvent(&tme);
                     trackingMouse = true;
                 }
-                renderer.SetMousePos(x, y, true);
+                bool hoverChanged = renderer.SetMousePos(x, y, true, BuildStatus());
+
+                if (crop.IsActive() && crop.IsDragging()) {
+                    bool shiftDown = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    crop.OnMouseMove(x, y, renderer.GetImageScreenRect(), shiftDown);
+                    RequestRedraw();
+                    return 0;
+                }
 
                 if (isDragging) {
                     float dx = x - static_cast<float>(dragLastPt.x);
@@ -1007,15 +1276,21 @@ public:
                     dragLastPt.x = static_cast<LONG>(x);
                     dragLastPt.y = static_cast<LONG>(y);
                     renderer.PanBy(dx, dy);
+                    RequestRedraw();
+                    return 0;
                 }
-                RequestRedraw();
+
+                if (hoverChanged) {
+                    RequestRedraw();
+                }
                 return 0;
             }
 
             case WM_MOUSELEAVE:
                 trackingMouse = false;
-                renderer.SetMousePos(-1000.0f, -1000.0f, false);
-                RequestRedraw();
+                if (renderer.SetMousePos(-1000.0f, -1000.0f, false, BuildStatus())) {
+                    RequestRedraw();
+                }
                 return 0;
 
             case WM_SETCURSOR: {
@@ -1023,10 +1298,17 @@ public:
                     POINT pt{};
                     GetCursorPos(&pt);
                     ScreenToClient(hwnd, &pt);
+                    float fx = static_cast<float>(pt.x);
+                    float fy = static_cast<float>(pt.y);
+
                     if (isDragging) {
                         SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
-                    } else if (renderer.HitTest(static_cast<float>(pt.x), static_cast<float>(pt.y)) != HudAction::None) {
+                    } else if (renderer.HitTest(fx, fy) != HudAction::None ||
+                               renderer.HitTestThumbnail(fx, fy) >= 0) {
                         SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    } else if (crop.IsActive()) {
+                        CropHandle h = crop.HitTestHandle(fx, fy, renderer.GetImageScreenRect(), renderer.GetDpiScale());
+                        SetCursor(crop.GetCursorForHandle(h));
                     } else {
                         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
                     }
@@ -1038,12 +1320,30 @@ public:
             case WM_LBUTTONDOWN: {
                 float x = static_cast<float>(GET_X_LPARAM(lParam));
                 float y = static_cast<float>(GET_Y_LPARAM(lParam));
+
                 HudAction act = renderer.HitTest(x, y);
                 if (act != HudAction::None) {
                     ExecuteHudAction(act);
                     return 0;
                 }
-                // In frameless mode, Alt+LeftDrag or dragging a fitted image moves the window
+
+                if (crop.IsActive()) {
+                    if (crop.OnMouseDown(x, y, renderer.GetImageScreenRect(), renderer.GetDpiScale())) {
+                        SetCapture(hwnd);
+                        RequestRedraw();
+                    }
+                    return 0;
+                }
+
+                int thumbIdx = renderer.HitTestThumbnail(x, y);
+                if (thumbIdx >= 0) {
+                    NavigateToIndex(thumbIdx);
+                    return 0;
+                }
+                if (renderer.IsPointInThumbStrip(x, y)) {
+                    return 0;
+                }
+
                 if (isFrameless && (((GetKeyState(VK_MENU) & 0x8000) != 0) || renderer.IsFitMode())) {
                     ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
@@ -1058,6 +1358,11 @@ public:
             }
 
             case WM_LBUTTONUP:
+                if (crop.IsActive() && crop.OnMouseUp()) {
+                    ReleaseCapture();
+                    RequestRedraw();
+                    return 0;
+                }
                 if (isDragging) {
                     isDragging = false;
                     ReleaseCapture();
@@ -1067,7 +1372,8 @@ public:
             case WM_LBUTTONDBLCLK: {
                 float x = static_cast<float>(GET_X_LPARAM(lParam));
                 float y = static_cast<float>(GET_Y_LPARAM(lParam));
-                if (renderer.IsPointOverUi(x, y)) return 0;
+                if (crop.IsActive()) return 0;
+                if (renderer.IsPointOverUi(x, y, BuildStatus())) return 0;
                 if (renderer.HasImage()) {
                     renderer.ToggleFitAndActual();
                     UpdateTitle();
@@ -1079,7 +1385,7 @@ public:
             }
 
             case WM_MBUTTONDOWN:
-                if (renderer.HasImage()) {
+                if (!crop.IsActive() && renderer.HasImage()) {
                     renderer.ResetTransform();
                     UpdateTitle();
                     TriggerToast(L"Reset View");
@@ -1121,6 +1427,7 @@ public:
                 return 0;
 
             case WM_DESTROY:
+                DrainPendingMessages();
                 renderer.Shutdown();
                 PostQuitMessage(0);
                 return 0;
@@ -1146,6 +1453,32 @@ LRESULT CALLBACK StaticWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+int RunHeadlessCropTest(const std::wstring& outFile, const std::wstring& rectSpec,
+                        int rotDeg, const std::wstring& inFile) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    if (swscanf(rectSpec.c_str(), L"%d,%d,%d,%d", &cx, &cy, &cw, &ch) != 4 ||
+        cx < 0 || cy < 0 || cw <= 0 || ch <= 0) {
+        CoUninitialize();
+        return 2;
+    }
+
+    auto img = DecodeImageFromFile(NormalizeFullPath(inFile), 16384);
+    if (!img || !img->ok || img->frames.empty()) {
+        CoUninitialize();
+        return 3;
+    }
+
+    DecodedFrame transformed = TransformFramePixels(img->frames[0], rotDeg, false, false);
+    DecodedFrame cropped = CropFramePixels(transformed,
+                                           static_cast<uint32_t>(cx), static_cast<uint32_t>(cy),
+                                           static_cast<uint32_t>(cw), static_cast<uint32_t>(ch));
+    std::wstring err;
+    bool ok = SaveFrameToFile(cropped, NormalizeFullPath(outFile), err);
+    CoUninitialize();
+    return ok ? 0 : 4;
+}
+
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
@@ -1155,12 +1488,18 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     QueryPerformanceFrequency(&app.qpcFreq);
     QueryPerformanceCounter(&app.startQpc);
 
-    // Parse command line arguments first so we can start decoding the image
-    // in parallel with Win32 window + Direct2D initialization!
     std::wstring initialTarget;
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
+        if (argc == 6 && wcscmp(argv[1], L"--test-crop") == 0) {
+            std::wstring outFile = argv[2];
+            std::wstring rectSpec = argv[3];
+            int rotDeg = _wtoi(argv[4]);
+            std::wstring inFile = argv[5];
+            LocalFree(argv);
+            return RunHeadlessCropTest(outFile, rectSpec, rotDeg, inFile);
+        }
         for (int i = 1; i < argc; ++i) {
             std::wstring arg = argv[i];
             if (arg == L"--bench" && i + 1 < argc) {
@@ -1168,6 +1507,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 app.benchOutputFile = argv[++i];
             } else if (arg == L"--bench") {
                 app.benchMode = true;
+            } else if (arg == L"--start-crop") {
+                app.startInCropMode = true;
             } else if (initialTarget.empty()) {
                 initialTarget = arg;
             }
@@ -1175,14 +1516,15 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         LocalFree(argv);
     }
 
-    // Parallel cold-start pre-decode of the target image file
     struct PreloadState {
         std::mutex mtx;
         std::condition_variable cv;
         std::shared_ptr<DecodedImage> img;
         bool done = false;
+        std::atomic<bool> canceled{false};
         HWND notifyHwnd = nullptr;
         uint64_t notifyGen = 0;
+        std::thread worker;
     };
     std::shared_ptr<PreloadState> preload;
     std::wstring initialFullPath;
@@ -1194,7 +1536,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
             initialIsFile = true;
             preload = std::make_shared<PreloadState>();
-            std::thread([preload, path = initialFullPath]() {
+            preload->worker = std::thread([preload, path = initialFullPath]() {
                 CoInitializeEx(nullptr, COINIT_MULTITHREADED);
                 auto decoded = DecodeImageFromFile(path, 16384);
                 CoUninitialize();
@@ -1210,7 +1552,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                 }
                 preload->cv.notify_one();
 
-                if (targetHwnd && IsWindow(targetHwnd)) {
+                if (!preload->canceled.load() && targetHwnd && IsWindow(targetHwnd)) {
                     auto* holder = new std::shared_ptr<DecodedImage>(decoded);
                     if (!PostMessageW(targetHwnd, WM_APP_IMAGE_READY,
                                       static_cast<WPARAM>(gen),
@@ -1218,7 +1560,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
                         delete holder;
                     }
                 }
-            }).detach();
+            });
         }
     }
 
@@ -1227,7 +1569,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     int winW = 1180, winH = 760;
     app.LoadPrefs(winW, winH);
 
-    // Center on primary monitor work area
     RECT workArea{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
     int screenW = workArea.right - workArea.left;
@@ -1258,15 +1599,22 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         nullptr, nullptr, hInstance, &app);
 
     if (!hwnd) {
+        if (preload) {
+            preload->canceled.store(true);
+            if (preload->worker.joinable()) preload->worker.join();
+        }
         CoUninitialize();
         return 1;
     }
 
-    // Native Windows 11 dark titlebar BEFORE showing window (zero white flash!)
     BOOL darkMode = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkMode, sizeof(darkMode));
 
     if (!app.renderer.Initialize(hwnd)) {
+        if (preload) {
+            preload->canceled.store(true);
+            if (preload->worker.joinable()) preload->worker.join();
+        }
         DestroyWindow(hwnd);
         CoUninitialize();
         return 1;
@@ -1282,20 +1630,19 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         std::shared_ptr<DecodedImage> readyImg;
         {
             std::unique_lock<std::mutex> lock(preload->mtx);
-            // Wait briefly for the parallel decode that started at process launch
             if (!preload->done) {
                 preload->cv.wait_for(lock, std::chrono::milliseconds(60), [&]() { return preload->done; });
             }
             if (preload->done) {
                 readyImg = preload->img;
             } else {
-                // Still decoding a huge file: let it post WM_APP_IMAGE_READY when done
                 preload->notifyHwnd = hwnd;
                 preload->notifyGen = app.generation;
                 app.isLoading = true;
             }
         }
         if (readyImg) {
+            app.loader.PutCached(initialFullPath, readyImg);
             app.ApplyLoadedImage(readyImg);
         }
     } else if (!initialTarget.empty()) {
@@ -1305,12 +1652,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
 
-    // Kick off sibling folder scan & extra WIC codec discovery AFTER first paint
     if (initialIsFile && !app.currentFolder.empty()) {
-        app.loader.RequestFolderScan(app.currentFolder, app.currentPath, app.generation);
+        app.folderScanGen = 1;
+        app.loader.RequestFolderScan(app.currentFolder, app.currentPath, app.folderScanGen);
     }
     if (!app.benchMode) {
-        DiscoverExtraWicExtensionsAsync();
+        app.loader.StartCodecDiscovery();
     }
 
     MSG msg{};
@@ -1319,6 +1666,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
+    if (preload) {
+        preload->canceled.store(true);
+        if (preload->worker.joinable()) preload->worker.join();
+    }
     if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
     CoUninitialize();
     return static_cast<int>(msg.wParam);

@@ -40,7 +40,7 @@ $flags = @(
     "-Wall", "-Wextra", "-Wno-unknown-pragmas",
     "-municode", "-mwindows",
     "-DUNICODE", "-D_UNICODE",
-    "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-DNTDDI_VERSION=0x0A000008"
+    "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-DNTDDI_VERSION=0x0A000400"
 )
 
 if ($DebugBuild) {
@@ -52,6 +52,8 @@ if ($DebugBuild) {
 $sources = @(
     (Join-Path $root "src\main.cpp"),
     (Join-Path $root "src\image_loader.cpp"),
+    (Join-Path $root "src\svg_decoder.cpp"),
+    (Join-Path $root "src\crop_controller.cpp"),
     (Join-Path $root "src\renderer.cpp"),
     $resObj
 )
