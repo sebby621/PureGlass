@@ -15,10 +15,12 @@ A minimal, zero-bloat native **Windows 11 (x64)** image viewer inspired by Image
 
 ---
 
-## Quick Start
+## Download & Quick Start
 
-1. Run `build\PureGlass.exe` (or drop any image/folder onto it).
-2. *(Optional)* Register in Windows **Open With** and **Default Apps** (current user only, no Admin needed):
+1. Download `PureGlass.exe` (or `PureGlass-Portable-x64.zip`) from the [**Releases**](https://github.com/sebby621/PureGlass/releases) page, or build from source below.
+2. Run `PureGlass.exe` directly — or drag and drop any image or folder onto it.
+   - *Windows SmartScreen note:* Because this is an unsigned indie executable, Windows may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway**, or inspect and compile from source using `build.ps1`.
+3. *(Optional)* Register in Windows **Open With** and **Default Apps** (current user only, no Admin needed):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\register-file-associations.ps1
    ```
@@ -68,3 +70,9 @@ Output: `build\PureGlass.exe` (64-bit PE32+ executable)
 | Right-Click Context Menu | `Right-Click` |
 | Shortcuts Overlay | `F1` or `?` |
 | Exit Fullscreen / Frameless / Crop / Close App | `Esc` |
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE). Inspired by the clean viewing workflow of ImageGlass, built from scratch in native C++20 for Windows 11.
