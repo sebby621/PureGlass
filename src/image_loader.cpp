@@ -364,7 +364,11 @@ std::shared_ptr<DecodedImage> DecodeWithFactory(IWICImagingFactory* factory, Svg
         }
 
         const size_t frameBytes = static_cast<size_t>(frameBytes64);
+#if defined(_WIN64)
         constexpr size_t MAX_ANIM_BYTES = 256ull * 1024ull * 1024ull;
+#else
+        constexpr size_t MAX_ANIM_BYTES = 96ull * 1024ull * 1024ull;
+#endif
         UINT maxFrames = static_cast<UINT>(std::max<size_t>(1, MAX_ANIM_BYTES / frameBytes));
         UINT decodeCount = std::min(frameCount, maxFrames);
 

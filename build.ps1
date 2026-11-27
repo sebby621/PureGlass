@@ -1,39 +1,65 @@
 param(
+    [ValidateSet("x64", "x86")]
+    [string]$Arch = "x64",
     [switch]$DebugBuild
 )
 
 $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $buildDir = Join-Path $root "build"
-New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+$archDir = Join-Path $buildDir $Arch
+New-Item -ItemType Directory -Force -Path $archDir | Out-Null
 
-# Locate WinLibs / MinGW-w64 toolchain
-function Find-Tool([string]$name) {
-    $cmd = Get-Command $name -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $pkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*" -Recurse -Filter "$name.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($pkg) { return $pkg.FullName }
-    throw "Could not find $name.exe. Install WinLibs with: winget install BrechtSanders.WinLibs.POSIX.UCRT"
+function Find-Toolchain([string]$targetArch) {
+    if ($targetArch -eq "x86") {
+        # Prefer LLVM-MinGW UCRT i686 cross-compiler
+        $cmd = Get-Command "i686-w64-mingw32-clang++" -ErrorAction SilentlyContinue
+        if ($cmd) {
+            $dir = Split-Path $cmd.Source -Parent
+            return @{ Cxx = $cmd.Source; Windres = (Join-Path $dir "i686-w64-mingw32-windres.exe"); BinDir = $dir; IsClang = $true }
+        }
+        $pkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*" -Recurse -Filter "i686-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($pkg) {
+            $dir = Split-Path $pkg.FullName -Parent
+            return @{ Cxx = $pkg.FullName; Windres = (Join-Path $dir "i686-w64-mingw32-windres.exe"); BinDir = $dir; IsClang = $true }
+        }
+        throw "Could not find 32-bit compiler (i686-w64-mingw32-clang++). Install with: winget install MartinStorsjo.LLVM-MinGW.UCRT"
+    }
+
+    # x64: use WinLibs GCC or LLVM-MinGW x86_64
+    $cmd = Get-Command "g++" -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $dir = Split-Path $cmd.Source -Parent
+        return @{ Cxx = $cmd.Source; Windres = (Join-Path $dir "windres.exe"); BinDir = $dir; IsClang = $false }
+    }
+    $pkg = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*" -Recurse -Filter "g++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pkg) {
+        $dir = Split-Path $pkg.FullName -Parent
+        return @{ Cxx = $pkg.FullName; Windres = (Join-Path $dir "windres.exe"); BinDir = $dir; IsClang = $false }
+    }
+    $llvm = Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\MartinStorsjo.LLVM-MinGW*" -Recurse -Filter "x86_64-w64-mingw32-clang++.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($llvm) {
+        $dir = Split-Path $llvm.FullName -Parent
+        return @{ Cxx = $llvm.FullName; Windres = (Join-Path $dir "x86_64-w64-mingw32-windres.exe"); BinDir = $dir; IsClang = $true }
+    }
+    throw "Could not find x64 MinGW compiler. Install WinLibs with: winget install BrechtSanders.WinLibs.POSIX.UCRT"
 }
 
-$gpp = Find-Tool "g++"
-$windres = Find-Tool "windres"
-$binDir = Split-Path $gpp -Parent
-$env:PATH = "$binDir;$env:PATH"
+$tc = Find-Toolchain $Arch
+$env:PATH = "$($tc.BinDir);$env:PATH"
 
-# Generate icon if missing
 $icoPath = Join-Path $root "resources\pureglass.ico"
 if (-not (Test-Path $icoPath)) {
     & (Join-Path $root "scripts\generate-icon.ps1") -OutPath $icoPath
 }
 
-Write-Host "Compiling resources..." -ForegroundColor Cyan
-$resObj = Join-Path $buildDir "app.res"
-& $windres (Join-Path $root "resources\app.rc") -O coff -o $resObj
+Write-Host "[$Arch] Compiling resources..." -ForegroundColor Cyan
+$resObj = Join-Path $archDir "app.res"
+& $tc.Windres (Join-Path $root "resources\app.rc") -O coff -o $resObj
 if ($LASTEXITCODE -ne 0) { throw "windres failed with exit code $LASTEXITCODE" }
 
-Write-Host "Compiling PureGlass.exe..." -ForegroundColor Cyan
-$exeOut = Join-Path $buildDir "PureGlass.exe"
+Write-Host "[$Arch] Compiling PureGlass.exe..." -ForegroundColor Cyan
+$exeOut = Join-Path $archDir "PureGlass.exe"
 
 $flags = @(
     "-std=c++20",
@@ -45,6 +71,9 @@ $flags = @(
 
 if ($DebugBuild) {
     $flags += @("-O0", "-g")
+} elseif ($Arch -eq "x86") {
+    # Avoid stripping (-s) on 32-bit lld builds to prevent Windows Defender heuristic false positives
+    $flags += @("-O2", "-DNDEBUG", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections")
 } else {
     $flags += @("-O3", "-DNDEBUG", "-s", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections")
 }
@@ -67,8 +96,12 @@ $libs = @(
 )
 
 $args = $flags + $sources + @("-o", $exeOut) + $libs
-& $gpp @args
-if ($LASTEXITCODE -ne 0) { throw "g++ failed with exit code $LASTEXITCODE" }
+& $tc.Cxx @args
+if ($LASTEXITCODE -ne 0) { throw "Compiler failed with exit code $LASTEXITCODE" }
+
+if ($Arch -eq "x64") {
+    Copy-Item $exeOut (Join-Path $buildDir "PureGlass.exe") -Force
+}
 
 $sizeKB = [math]::Round((Get-Item $exeOut).Length / 1KB, 1)
-Write-Host "Build succeeded: $exeOut ($sizeKB KB)" -ForegroundColor Green
+Write-Host "[$Arch] Build succeeded: $exeOut ($sizeKB KB)" -ForegroundColor Green

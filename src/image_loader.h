@@ -134,8 +134,13 @@ private:
     std::atomic<uint64_t> m_latestFolderGen{0};
 
     // Full-image LRU cache
+#if defined(_WIN64)
     static constexpr size_t MAX_CACHE_ITEMS = 9;
     static constexpr size_t MAX_CACHE_BYTES = 384ull * 1024ull * 1024ull;
+#else
+    static constexpr size_t MAX_CACHE_ITEMS = 5;
+    static constexpr size_t MAX_CACHE_BYTES = 128ull * 1024ull * 1024ull;
+#endif
     std::mutex m_cacheMutex;
     std::list<std::pair<std::wstring, std::shared_ptr<DecodedImage>>> m_lruList;
     std::unordered_map<std::wstring, decltype(m_lruList)::iterator> m_lruMap;
