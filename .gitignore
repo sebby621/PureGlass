@@ -1,0 +1,7 @@
+build/
+*.res
+*.obj
+*.o
+*.pdb
+*.log
+bench_*.txt
